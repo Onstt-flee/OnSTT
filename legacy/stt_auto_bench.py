@@ -6,7 +6,7 @@ from gtts import gTTS
 from faster_whisper import WhisperModel
 
 # 🛠️ 백엔드 실제 API 주소 세팅 (팀 규칙 준수)
-API_URL = "http://210.110.250.32:8000"
+API_URL = "http://25.18.230.25:8000"
 SESSION_API_URL = f"{API_URL}/sessions"
 UTTERANCE_API_URL = f"{API_URL}/utterances"
 

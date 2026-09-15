@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>일본어 학습 AI 분석 시연 뷰어</title>
+    <link href="https://fonts.googleapis.com/css2?family=Pretendard:wght@400;600;700&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --bg-color: #090d16;
+            --panel-bg: rgba(17, 24, 39, 0.85);
+            --border-color: rgba(255, 255, 255, 0.1);
+            --text-main: #f3f4f6;
+            --text-sub: #9ca3af;
+            --accent-green: #10b981;
+            --accent-purple: #8b5cf6;
+            --accent-blue: #60a5fa;
+        }
+
+        body {
+            font-family: 'Pretendard', sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-main);
+            margin: 0;
+            padding: 40px 20px;
+            min-height: 100vh;
+            background-image: radial-gradient(circle at 80% 20%, rgba(139, 92, 246, 0.1) 0%, transparent 40%),
+                              radial-gradient(circle at 20% 80%, rgba(59, 130, 246, 0.1) 0%, transparent 40%);
+        }
+
+        .header {
+            max-width: 900px; margin: 0 auto 30px auto; text-align: center;
+            background: var(--panel-bg); backdrop-filter: blur(16px);
+            padding: 24px 30px; border-radius: 20px; border: 1px solid var(--border-color);
+        }
+
+        h1 {
+            margin: 0; font-size: 1.75rem; font-weight: 700;
+            background: linear-gradient(90deg, #60a5fa, #a78bfa);
+            -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+        }
+
+        .container { max-width: 900px; margin: 0 auto; }
+
+        .analysis-card {
+            background: var(--panel-bg); backdrop-filter: blur(16px);
+            border: 1px solid var(--border-color); border-radius: 20px; padding: 32px;
+            box-shadow: 0 10px 40px rgba(0,0,0,0.4);
+        }
+
+        .card-header {
+            display: flex; justify-content: space-between; align-items: center;
+            margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+        }
+
+        .time-stamp {
+            font-size: 0.8rem; color: var(--text-sub); font-family: 'Fira Code', monospace;
+            background: rgba(255, 255, 255, 0.05); padding: 6px 12px; border-radius: 6px;
+        }
+
+        .status-badge {
+            font-size: 0.9rem; color: var(--accent-green); font-weight: 700;
+            background: rgba(16, 185, 129, 0.15); padding: 6px 16px; border-radius: 20px;
+            border: 1px solid rgba(16, 185, 129, 0.3);
+        }
+
+        .content-grid { display: flex; flex-direction: column; gap: 20px; }
+
+        .content-box { background: rgba(31, 41, 55, 0.4); padding: 20px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.05); }
+
+        .box-title { font-size: 0.85rem; font-weight: 600; color: var(--text-sub); text-transform: uppercase; margin-bottom: 8px; }
+        .box-text { font-size: 1.2rem; line-height: 1.5; word-break: keep-all; }
+        
+        .stt-text { color: #cbd5e1; }
+        .corrected-text { color: var(--accent-blue); font-weight: 700; }
+        .feedback-text { color: var(--accent-green); }
+    </style>
+</head>
+<body>
+
+    <div class="header">
+        <h1>🎙️ 실시간 일본어 발화 AI 심층 분석 시연 뷰어</h1>
+    </div>
+
+    <div class="container">
+        <div class="analysis-card">
+            <div class="card-header">
+                <span class="status-badge">🟢 녹음 및 분석 데이터 수신 대기 중...</span>
+                <span class="time-stamp">마지막 갱신 시각: <span id="updateTime">대기 중...</span></span>
+            </div>
+            <div class="content-grid">
+                <div class="content-box">
+                    <div class="box-title">🗣️ 감지된 원본 텍스트 (STT)</div>
+                    <div class="box-text stt-text" id="rawText">마이크에 일본어를 말해주세요.</div>
+                </div>
+                <div class="content-box">
+                    <div class="box-title">✨ AI 교정 텍스트</div>
+                    <div class="box-text corrected-text" id="correctedText">-</div>
+                </div>
+                <div class="content-box">
+                    <div class="box-title">💡 한국어 피드백 해설</div>
+                    <div class="box-text feedback-text" id="feedbackKo">-</div>
+                </div>
+                <div class="content-box">
+                    <div class="box-title">🇯🇵 일본어 피드백 해설</div>
+                    <div class="box-text feedback-text" style="color: #93c5fd;" id="feedbackJa">-</div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        let lastModified = null;
+
+        async function loadLocalResult() {
+            try {
+                // 브라우저 로컬 환경(동일 폴더)에 생성된 result.json을 읽어옵니다.
+                // 브라우저 정책상 file:// 대신 가상 서버를 띄워야 안전하게 읽힙니다.
+                const response = await fetch('result.json?t=' + new Date().getTime());
+                if (!response.ok) return;
+                
+                const data = await response.json();
+                
+                // 화면 갱신
+                document.getElementById('rawText').innerText = data.raw_text || '데이터 없음';
+                document.getElementById('correctedText').innerText = data.corrected_text || '학습 내용 양호';
+                document.getElementById('feedbackKo').innerText = data.feedback_ko || '문법 오류가 없습니다.';
+                document.getElementById('feedbackJa').innerText = data.feedback_ja || '文法エラーが検出されませんでした。';
+                document.getElementById('updateTime').innerText = new Date().toLocaleTimeString();
+
+            } catch (e) {
+                // 파일이 아직 생성되지 않았을 수 있으므로 대기합니다.
+                console.log("결과 파일 대기 중...");
+            }
+        }
+
+        // 0.5초 주기로 result.json 파일을 계속 읽어옵니다.
+        setInterval(loadLocalResult, 500);
+    </script>
+</body>
+</html>
