@@ -1,0 +1,8 @@
+{
+  "wsl_distribution": "Ubuntu-24.04",
+  "wsl_backend": "/home/jhlee/Onstt-backend",
+  "llama_server": "/home/jhlee/llama.cpp/build-no-ui/bin/llama-server",
+  "model": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+  "adapter": "judgment-v0.2-d-f16.gguf",
+  "com_port": "auto"
+}

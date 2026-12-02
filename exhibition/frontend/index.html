@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ONSTT · 일본어 회화</title>
+<link rel="stylesheet" href="/dashboard.css">
+<script defer src="/dashboard.js"></script>
+</head>
+<body>
+<header class="top">
+  <a href="/" class="brand">ONSTT</a>
+  <div id="connections" class="connections" aria-live="polite"></div>
+  <button id="fullscreen">전체 화면</button>
+</header>
+<main>
+  <div class="heading">
+    <div><p class="eyebrow">ON-DEVICE AI</p><h1>일본어 회화 연습</h1></div>
+    <div class="controls">
+      <p id="activity" role="status">MK3 연결 대기</p>
+      <button class="primary" id="start" disabled>녹음 시작</button>
+      <button id="stop" disabled>녹음 종료</button>
+    </div>
+  </div>
+  <p id="error" role="alert" hidden></p>
+  <section class="metrics" id="metrics" aria-label="MK3 UART 실측 성능"></section>
+  <div class="workspace">
+    <section class="card conversation">
+      <h2>음성 인식 원문</h2>
+      <p id="transcript" class="japanese" lang="ja">—</p>
+      <div class="divider"></div>
+      <h2>AI 교정 문장</h2>
+      <p id="corrected" class="japanese corrected" lang="ja">—</p>
+      <dl class="learning">
+        <div><dt>한글 발음</dt><dd id="pronunciation">—</dd></div>
+        <div><dt>한국어 번역</dt><dd id="translation">—</dd></div>
+      </dl>
+      <h2>교정 피드백</h2>
+      <p id="feedback-ko">—</p>
+      <p id="feedback-ja" class="muted" lang="ja"></p>
+    </section>
+    <aside>
+      <section class="card">
+        <div class="section-head"><h2>일본어 테스트 문장</h2><a href="/tools/STT_Test_Generator_JP.html" target="_blank" rel="noopener">별도 창 ↗</a></div>
+        <iframe title="일본어 테스트 문장 생성기" src="/tools/STT_Test_Generator_JP.html"></iframe>
+      </section>
+      <section class="card">
+        <div class="section-head"><h2>AI 단어장</h2><button id="saved-toggle" aria-pressed="false">저장한 단어</button></div>
+        <ul id="words"></ul>
+      </section>
+    </aside>
+  </div>
+  <details class="card diagnostics"><summary>상세 UART 로그</summary><pre id="logs"></pre></details>
+</main>
+</body>
+</html>

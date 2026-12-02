@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ONSTT · 일본어 테스트 문장</title>
+<style>
+:root{color-scheme:dark;font-family:"Malgun Gothic","Yu Gothic UI",system-ui,sans-serif;background:#081121;color:#edf5ff}body{max-width:760px;margin:2rem auto;padding:0 1rem}body.embed{margin:0;padding:0;background:#101e33}.embed h1{display:none}label{color:#b0c4df;font-size:.85rem}section{background:#0b172a;border:1px solid #28405f;border-radius:9px;padding:.72rem;margin:.55rem 0}p{margin:.24rem 0}#jp{font-weight:750;font-size:clamp(1.12rem,4vw,1.75rem);color:#a9ceff}#ko{font-weight:650}#meaning,#notice{color:#b0c4df}button,select{font:inherit;font-size:.86rem;color:inherit;background:#1a3455;border:1px solid #365374;border-radius:7px;padding:.35rem .55rem}button{cursor:pointer}
+</style>
+</head>
+<body>
+<h1>일본어 테스트 문장</h1>
+<label>난이도 <select id="level"><option value="easy">초급</option><option value="medium">중급</option><option value="hard">고급</option></select></label>
+<section aria-live="polite">
+<p id="jp" lang="ja"></p><p id="ko"></p><p id="meaning"></p>
+</section>
+<button id="next">다음 문장</button> <button id="copy">문장 복사</button> <small id="notice" role="status"></small>
+<script>
+"use strict";
+if (window.self !== window.top) document.body.classList.add("embed");
+const corpus = {
+  easy: [
+    ["毎朝パンを食べます。","마이아사 판오 타베마스.","매일 아침 빵을 먹습니다."],
+    ["駅はどこですか。","에키와 도코데스카.","역은 어디에 있나요?"],
+    ["今日はいい天気ですね。","쿄오와 이이 텐키데스네.","오늘은 날씨가 좋네요."],
+    ["日本語を勉強しています。","니혼고오 벤쿄오 시테이마스.","일본어를 공부하고 있습니다."],
+    ["水を一杯ください。","미즈오 잇파이 쿠다사이.","물 한 잔 주세요."],
+  ],
+  medium: [
+    ["週末に友達と映画を見に行きます。","슈우마츠니 토모다치토 에이가오 미니 이키마스.","주말에 친구와 영화를 보러 갑니다."],
+    ["電車が遅れたので、会議に間に合いませんでした。","덴샤가 오쿠레타노데, 카이기니 마니아이마센데시타.","전철이 늦어서 회의에 늦었습니다."],
+    ["この料理の作り方を教えてもらえますか。","코노 료오리노 츠쿠리카타오 오시에테 모라에마스카.","이 요리 만드는 법을 알려 주실 수 있나요?"],
+    ["雨が降ったら、家で本を読みます。","아메가 훗타라, 이에데 혼오 요미마스.","비가 오면 집에서 책을 읽습니다."],
+  ],
+  hard: [
+    ["時間に余裕があれば、帰りに本屋へ寄ろうと思います。","지칸니 요유우가 아레바, 카에리니 혼야에 요로오토 오모이마스.","시간에 여유가 있으면 돌아오는 길에 서점에 들르려고 합니다."],
+    ["説明を聞いて初めて、問題の原因が分かりました。","세츠메이오 키이테 하지메테, 몬다이노 겐인가 와카리마시타.","설명을 듣고 나서야 문제의 원인을 알았습니다."],
+    ["予定が変更になった場合は、事前に連絡してください。","요테이가 헨코오니 낫타 바아이와, 지젠니 렌라쿠 시테 쿠다사이.","일정이 변경되면 미리 연락해 주세요."],
+    ["練習を重ねるうちに、少しずつ自信がついてきました。","렌슈우오 카사네루 우치니, 스코시즈츠 지신가 츠이테키마시타.","연습을 거듭하면서 조금씩 자신감이 생겼습니다."],
+  ],
+};
+const get = id => document.getElementById(id);
+let previous;
+function next() {
+  const list = corpus[get("level").value].filter(item => item !== previous);
+  previous = list[Math.floor(Math.random() * list.length)];
+  ["jp", "ko", "meaning"].forEach((id, i) => { get(id).textContent = previous[i]; });
+  get("notice").textContent = "";
+}
+get("next").onclick = get("level").onchange = next;
+get("copy").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(previous[0]);
+    get("notice").textContent = "복사했습니다.";
+  } catch {
+    const range = document.createRange();
+    range.selectNodeContents(get("jp"));
+    window.getSelection().removeAllRanges();
+    window.getSelection().addRange(range);
+    get("notice").textContent = document.execCommand("copy") ? "복사했습니다." : "선택된 문장을 Ctrl+C로 복사하세요.";
+  }
+};
+next();
+</script>
+</body>
+</html>
