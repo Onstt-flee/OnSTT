@@ -6,7 +6,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from server import Exhibition
-from pronunciation import hangul_reading
+from japanese_reading import JapaneseReading
+from model_tasks import japanese_feedback
+from pronunciation import hangul_reading, validate_kana_runs
 
 
 class Mk3FlowTest(unittest.TestCase):
@@ -27,10 +29,20 @@ class Mk3FlowTest(unittest.TestCase):
                 self.assertEqual(data["stt_text"], "毎朝パンを食べます。")
                 self.assertEqual(data["duration"], 2.5)
                 return {"utterance_id": 31}
-            if route == "/utterances/31/analyze":
-                return {"corrected_text": "毎朝パンを食べます。"}
+            if route == "/utterances/31/judgment":
+                return {"decision": "acceptable", "corrected_text": "毎朝パンを食べます。",
+                        "error_types": [], "reason_ko": "자연스럽습니다.",
+                        "model_name": "judgment-v02d", "adapter_name": "judgment"}
+            if route == "/performance/analysis/31":
+                self.assertTrue(data["is_correct"])
+                return {"id": 42}
             if route == "/v1/chat/completions":
-                self.assertEqual(self.app.snapshot()["phase"], "translation")
+                state = self.app.snapshot()
+                self.assertEqual(state["phase"], "translation")
+                self.assertEqual(state["result"]["analysis"]["corrected_text"], "毎朝パンを食べます。")
+                self.assertEqual(data["id_slot"], 1)
+                self.assertEqual(data["lora"][0]["scale"], 0.0)
+                self.assertNotIn("original", data["messages"][-1]["content"])
                 return {"choices": [{"message": {"content": json.dumps({
                     "kana": "まいあさ ぱんお たべます",
                     "translation": "매일 아침 빵을 먹습니다.",
@@ -65,8 +77,49 @@ class Mk3FlowTest(unittest.TestCase):
     def test_phonetic_kana_to_hangul(self):
         self.assertEqual(hangul_reading("おみずお いっぱい ください"), "오미즈오 잇파이 쿠다사이")
         self.assertEqual(hangul_reading("がっこう"), "갓코우")
+        validate_kana_runs("紅茶を飲みました。", "こうちゃお のみました。")
+        with self.assertRaises(ValueError):
+            validate_kana_runs("紅茶を飲みました。", "こうちゃお のみます。")
         with self.assertRaises(ValueError):
             hangul_reading("水をください")
+
+    def test_judgment_insufficient_evidence_uses_existing_analysis(self):
+        original = "これはどれですか。"
+        with patch("server.request", side_effect=[
+            {"decision": "insufficient_evidence", "corrected_text": original},
+            {"corrected_text": original, "feedback_ja": "確認してください。"},
+        ]) as request:
+            analysis, feedback = self.app.correct(1, original)
+        self.assertIsNone(feedback)
+        self.assertEqual(analysis["corrected_text"], original)
+        self.assertEqual([call.args[1] for call in request.call_args_list],
+                         ["/utterances/1/judgment", "/utterances/1/analyze"])
+
+    def test_japanese_feedback_uses_actual_edits(self):
+        self.assertEqual(japanese_feedback([{"source": "を", "replacement": "に"}]),
+                         "「を」を「に」に修正しました。")
+
+    def test_judgment_cannot_reverse_negation(self):
+        original = "明日は学校へ行きません。"
+        with patch("server.request", return_value={
+            "decision": "needs_correction", "corrected_text": "明日は学校へ行きます。",
+            "model_name": "judgment-v02d", "adapter_name": "judgment",
+        }):
+            analysis, feedback = self.app.correct(1, original)
+        self.assertEqual(analysis["corrected_text"], original)
+        self.assertIsNone(analysis["is_correct"])
+        self.assertIn("부정", feedback["feedback_ko"])
+
+    def test_mecab_output_groups_prefix_particle_and_counter(self):
+        output = (
+            "お\t接頭詞,名詞接続,*,*,*,*,お,オ,オ\n"
+            "水\t名詞,一般,*,*,*,*,水,ミズ,ミズ\n"
+            "を\t助詞,格助詞,一般,*,*,*,を,ヲ,ヲ\n"
+            "一杯\t副詞,一般,*,*,*,*,一杯,イッパイ,イッパイ\n"
+            "ください\t動詞,自立,*,*,五段・ラ行特殊,命令ｉ,くださる,クダサイ,クダサイ\n"
+            "EOS\n"
+        )
+        self.assertEqual(hangul_reading(JapaneseReading.groups(output, {})), "오미즈오 잇파이 쿠다사이")
 
     def test_disconnect_clears_unsent_command(self):
         self.app.control("start")

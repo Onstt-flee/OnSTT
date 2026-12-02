@@ -4,5 +4,7 @@
   "llama_server": "/home/jhlee/llama.cpp/build-no-ui/bin/llama-server",
   "model": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
   "adapter": "judgment-v0.2-d-f16.gguf",
-  "com_port": "auto"
+  "com_port": "auto",
+  "llm_threads": 6,
+  "llm_batch_threads": 8
 }

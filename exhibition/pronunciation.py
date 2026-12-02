@@ -34,10 +34,30 @@ KANA.update({"ふぁ": "파", "ふぃ": "피", "ふぇ": "페", "ふぉ": "포",
 VOWELS = "아이우에오야이유에요아에외요우워웨위유으의이"
 
 
+def to_hiragana(text):
+    return "".join(chr(ord(ch) - 96) if "ァ" <= ch <= "ヶ" else ch for ch in text)
+
+
+def validate_kana_runs(sentence, kana):
+    """Require the model to preserve the parts already written phonetically."""
+    if not isinstance(kana, str):
+        raise ValueError("모델이 일본어 발음 읽기를 반환하지 않았습니다.")
+    runs = re.findall(r"[ぁ-ゖー]+", to_hiragana(sentence))
+    reading = "".join(re.findall(r"[ぁ-ゖー]+", to_hiragana(kana)))
+    particles = {"は": "[はわ]", "へ": "[へえ]", "を": "[をお]"}
+    offset = 0
+    for run in runs:
+        pattern = "".join(particles.get(ch, ch) for ch in run)
+        match = re.search(pattern, reading[offset:])
+        if not match:
+            raise ValueError("모델 발음에서 원문의 가나가 누락되었습니다.")
+        offset += match.end()
+
+
 def hangul_reading(text):
     if not isinstance(text, str) or not re.search("[ぁ-ゖァ-ヶ]", text):
         raise ValueError("모델이 일본어 발음 읽기를 반환하지 않았습니다.")
-    text = "".join(chr(ord(ch) - 96) if "ァ" <= ch <= "ヶ" else ch for ch in text.strip())
+    text = to_hiragana(text.strip())
     out = []
     index = 0
     while index < len(text):
