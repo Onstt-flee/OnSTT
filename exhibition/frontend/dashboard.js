@@ -112,8 +112,8 @@ function render(state) {
   put("corrected", analysis.corrected_text);
   put("feedback-ko", analysis.feedback_ko);
   put("feedback-ja", analysis.feedback_ja ?? "");
-  put("pronunciation", learning.pronunciation);
-  put("translation", learning.translation);
+  put("pronunciation", learning.pronunciation ?? learning.pronunciation_error);
+  put("translation", learning.translation ?? learning.translation_error);
   put("logs", (state.logs || []).join("\n"));
   const words = (result.words || []).map(word => ({
     ...word, pronunciation: typeof learning.readings?.[word.word] === "string" ? learning.readings[word.word] : "",

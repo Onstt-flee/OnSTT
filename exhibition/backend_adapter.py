@@ -35,11 +35,13 @@ def judgment_transport(*, request_body, **kwargs):
     response = call_endpoint(request_body={**request_body, "cache_prompt": True, "id_slot": JUDGMENT_SLOT}, **kwargs)
     if response["transport_success"]:
         timings = json.loads(response["raw_response"]).get("timings") or {}
+        usage = response.get("usage") or {}
         prefill, decode = timings.get("prompt_ms", 0), timings.get("predicted_ms", 0)
         logging.getLogger("uvicorn.error").info(
-            "Judgment timing: wall_ms=%.1f prefill_ms=%.1f decode_ms=%.1f api_wait_ms=%.1f cached_tokens=%s",
+            "Judgment timing: wall_ms=%.1f prefill_ms=%.1f decode_ms=%.1f api_wait_ms=%.1f cached_tokens=%s prompt_tokens=%s output_tokens=%s",
             response["latency_ms"], prefill, decode,
             max(0, response["latency_ms"] - prefill - decode), timings.get("cache_n"),
+            usage.get("prompt_tokens"), usage.get("completion_tokens"),
         )
     return response
 

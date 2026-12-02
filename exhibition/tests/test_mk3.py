@@ -8,7 +8,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from server import Exhibition
 from japanese_reading import JapaneseReading
-from model_tasks import japanese_feedback
+from model_tasks import KOREAN_NEGATION, changes_tense, japanese_feedback
 from pronunciation import hangul_reading, validate_kana_runs
 
 
@@ -109,6 +109,38 @@ class Mk3FlowTest(unittest.TestCase):
         self.assertEqual(analysis["corrected_text"], original)
         self.assertEqual([call.args[1] for call in request.call_args_list],
                          ["/utterances/1/judgment", "/utterances/1/analyze"])
+
+    def test_negative_past_repair_avoids_slow_fallback_after_judgment_contract_failure(self):
+        with patch("server.request", side_effect=RuntimeError("Judgment contract violation")) as request:
+            analysis, feedback = self.app.correct(33, "私は学生じゃないですでした")
+        self.assertEqual(analysis["corrected_text"], "私は学生ではありませんでした。")
+        self.assertEqual(request.call_args.args[1], "/utterances/33/judgment")
+        self.assertEqual(request.call_count, 1)
+        self.assertIn("과거", feedback["feedback_ko"])
+
+    def test_tense_and_korean_negative_copula(self):
+        self.assertTrue(changes_tense("私は学生ではありませんでした。", "私は学生ではありません。"))
+        self.assertFalse(changes_tense("昨日、学校に行きます。", "昨日、学校に行きました。"))
+        for sentence in ("저는 학생이 아닙니다.", "저는 학생이 아니었습니다.", "저는 학생이 아닌 사람입니다."):
+            self.assertIsNotNone(KOREAN_NEGATION.search(sentence))
+        self.assertIsNone(KOREAN_NEGATION.search("저는 학생입니다."))
+
+    def test_translation_failure_preserves_other_fields_and_final_time(self):
+        translation = {"choices": [{"message": {"content": '{"translation":"저는 학생이었습니다."}'}}]}
+        original = "私は学生じゃないですでした"
+        result = {"text": original, "perf": {}}
+        with (patch.object(self.app.reading, "lookup", return_value=("와타시와 가쿠세이", {})),
+              patch("server.request", side_effect=[
+                  {"session_id": 1}, {"utterance_id": 33}, RuntimeError("Judgment contract violation"),
+                  translation, translation, {"id": 4},
+              ]) as request):
+            self.app.analyze(result, None, time.monotonic())
+        self.assertEqual(result["analysis"]["corrected_text"], "私は学生ではありませんでした。")
+        self.assertEqual(result["learning"]["pronunciation"], "와타시와 가쿠세이")
+        self.assertIn("translation_error", result["learning"])
+        self.assertGreater(result["total_ms"], 0)
+        self.assertFalse(self.app.snapshot().get("error"))
+        self.assertEqual(sum(call.args[1] == "/v1/chat/completions" for call in request.call_args_list), 2)
 
     def test_japanese_feedback_uses_actual_edits(self):
         self.assertEqual(japanese_feedback([{"source": "を", "replacement": "に"}]),

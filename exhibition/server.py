@@ -18,7 +18,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from japanese_reading import REGIONS_KO, JapaneseReading
 from model_tasks import (
-    BASE_ALIAS, JUDGMENT_ALIAS, KOREAN_NEGATION, NEGATION, TIME_TERMS, japanese_feedback, learning_payload,
+    BASE_ALIAS, JUDGMENT_ALIAS, KOREAN_NEGATION, NEGATION, TIME_TERMS,
+    changes_tense, japanese_feedback, learning_payload, repair_negative_past,
 )
 from pronunciation import hangul_reading, validate_kana_runs
 
@@ -179,6 +180,7 @@ class Exhibition:
         if stages is None:
             stages = {}
         route = f"/utterances/{utterance_id}"
+        repaired = repair_negative_past(text)
         if re.search(r"[ぁ-ゖァ-ヶ一-龯]", text):
             started = time.monotonic()
             try:
@@ -190,17 +192,17 @@ class Exhibition:
                     stages["judgment_api_overhead"] = max(0, stages["judgment_http"] - latency)
                 decision = judgment["decision"]
                 corrected = judgment["corrected_text"]
-                if decision in {"acceptable", "needs_correction"} and re.search(r"[ぁ-ゖァ-ヶ一-龯]", corrected):
+                if not repaired and decision in {"acceptable", "needs_correction"} and re.search(r"[ぁ-ゖァ-ヶ一-龯]", corrected):
                     changed_negation = bool(NEGATION.search(text)) != bool(NEGATION.search(corrected))
                     changed_term = any(text.count(term) != corrected.count(term) for term in (*TIME_TERMS, *REGIONS_KO))
                     changed_number = re.findall(r"\d+", text) != re.findall(r"\d+", corrected)
-                    if changed_negation or changed_term or changed_number:
+                    if changed_negation or changed_term or changed_number or changes_tense(text, corrected):
                         return {
                             "corrected_text": text, "is_correct": None, "error_types": [],
                             "model_name": judgment["model_name"], "adapter_name": judgment["adapter_name"],
                         }, {
-                            "feedback_ko": "부정·시간·지명·수량의 의미를 보존하기 위해 원문을 유지했습니다.",
-                            "feedback_ja": "否定・時間・地名・数量の意味を保つため、原文を残しました。",
+                            "feedback_ko": "부정·시제·시간·지명·수량의 의미를 보존하기 위해 원문을 유지했습니다.",
+                            "feedback_ja": "否定・時制・時間・地名・数量の意味を保つため、原文を残しました。",
                         }
                     return {
                         "corrected_text": corrected, "is_correct": decision == "acceptable",
@@ -211,10 +213,25 @@ class Exhibition:
                         "feedback_ja": japanese_feedback(judgment["edits"]) if decision == "needs_correction" else "自然な文です。",
                     }
             except (RuntimeError, OSError, KeyError, ValueError) as exc:
-                logging.warning("Judgment fallback for utterance %d: %s", utterance_id, exc)
+                stages["judgment_http"] = (time.monotonic() - started) * 1000
+                logging.warning("Judgment result unavailable for utterance %d: %s", utterance_id, exc)
+        if repaired:
+            logging.info("Applied negative past copula repair to utterance %d", utterance_id)
+            return {
+                "corrected_text": repaired, "is_correct": False, "error_types": ["verb_conjugation_error"],
+                "model_name": "rule_based_repair", "adapter_name": None,
+            }, {
+                "feedback_ko": "겹친 어미를 정리해 과거의 부정 표현으로 고쳤습니다.",
+                "feedback_ja": "語尾の重なりを直し、過去の否定表現にしました。",
+            }
         started = time.monotonic()
         result = request(self.api, route + "/analyze", {}, timeout=135)
         stages["fallback_http"] = (time.monotonic() - started) * 1000
+        corrected = result.get("corrected_text") or text
+        if changes_tense(text, corrected) or bool(NEGATION.search(text)) != bool(NEGATION.search(corrected)):
+            result.update(corrected_text=text, is_correct=None, error_types=[],
+                          feedback_ko="원문의 시제와 부정 표현을 보존했습니다。",
+                          feedback_ja="原文の時制と否定の意味を保ちました。")
         return result, None
 
     def analyze(self, result, started, capture_ended=None):
@@ -280,6 +297,10 @@ class Exhibition:
                                                         translation_only=local_pronunciation is not None))
                     elapsed = (time.monotonic() - stage) * 1000
                     timing = response.get("timings") or {}
+                    usage = response.get("usage") or {}
+                    logging.info("Learning request utterance=%d attempt=%d prompt_tokens=%s cached_tokens=%s output_tokens=%s elapsed_ms=%.1f",
+                                 utterance_id, 2 if repair else 1, usage.get("prompt_tokens"), timing.get("cache_n"),
+                                 usage.get("completion_tokens"), elapsed)
                     prefill, decode = timing.get("prompt_ms", 0), timing.get("predicted_ms", 0)
                     for key, value in (
                         ("translation_http", elapsed), ("translation_prefill", prefill),
@@ -289,6 +310,8 @@ class Exhibition:
                         stages[key] = stages.get(key, 0) + value
                     try:
                         details = json.loads(response["choices"][0]["message"]["content"])
+                        if not isinstance(details, dict):
+                            raise ValueError("학습 모델 결과가 JSON 객체가 아닙니다.")
                         pronunciation = local_pronunciation
                         if pronunciation is None:
                             kana = details.get("kana")
@@ -303,15 +326,24 @@ class Exhibition:
                         if NEGATION.search(corrected) and not KOREAN_NEGATION.search(translation):
                             raise ValueError("번역에서 원문의 부정 표현을 확인할 수 없습니다.")
                         break
-                    except ValueError:
+                    except ValueError as exc:
+                        logging.warning("Learning validation utterance=%d attempt=%d: %s",
+                                        utterance_id, 2 if repair else 1, exc)
                         if repair:
                             raise
                 with self.lock:
                     result["learning"] = {"pronunciation": pronunciation, "translation": translation, "readings": readings}
+            except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError) as exc:
+                logging.warning("Learning result unavailable utterance=%d: %s", utterance_id, exc)
+                with self.lock:
+                    result["learning"]["translation_error"] = "번역을 표시할 수 없습니다."
+                    if local_pronunciation is None:
+                        result["learning"]["pronunciation_error"] = "발음을 표시할 수 없습니다."
+            finally:
+                with self.lock:
                     if capture_ended is not None:
                         self.result_published = time.monotonic()
                         result["total_ms"] = (self.result_published - capture_ended) * 1000
-            finally:
                 if feedback is not None:
                     stage = time.monotonic()
                     request(self.api, f"/performance/analysis/{utterance_id}",
