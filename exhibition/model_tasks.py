@@ -24,7 +24,6 @@ TRANSLATION_PROMPT = (
 )
 NEGATION = re.compile(r"ません|(?:ない|なかった|なく|ず|ぬ)(?=$|[、。,.！？!?\s]|です|でした|て|で|と)")
 KOREAN_NEGATION = re.compile(r"(?:^|\s)(?:안|못)(?:\s|[가-힣])|지\s*(?:않|못)|없|아니|아닌|아닐|아닙|아님|말아")
-NEGATIVE_PAST_COPULA_ERROR = re.compile(r"(?:じゃ|では)ないですでした[。！？!?\s]*$")
 PAST_ENDING = re.compile(r"(?:ました|でした|だった|なかった(?:です)?)$")
 NONPAST_ENDING = re.compile(r"(?:ます|ません|です|じゃない|ではない)$")
 PAST_TIME = ("昨日", "昨夜", "先週", "先月", "去年")
@@ -34,12 +33,6 @@ TIME_TERMS = {
     "先月": "지난달", "今月": "이번 달", "来月": "다음 달",
     "去年": "작년", "今年": "올해", "来年": "내년",
 }
-
-
-def repair_negative_past(text):
-    if NEGATIVE_PAST_COPULA_ERROR.search(text):
-        return NEGATIVE_PAST_COPULA_ERROR.sub("ではありませんでした。", text)
-    return None
 
 
 def changes_tense(original, corrected):
@@ -54,7 +47,7 @@ def changes_tense(original, corrected):
     return False
 
 
-def learning_payload(sentence, words=(), *, required_terms=None, max_tokens=None, repair=False, translation_only=False):
+def learning_payload(sentence, words=(), *, required_terms=None, max_tokens=None, translation_only=False):
     data = {"sentence": sentence}
     hints = [
         [word["matched_form"], word["reading"], word["meaning"][:45]]
@@ -66,12 +59,6 @@ def learning_payload(sentence, words=(), *, required_terms=None, max_tokens=None
         data["required_terms"] = required_terms
     if NEGATION.search(sentence):
         data["required_polarity"] = "negative"
-    if repair:
-        data["check"] = (
-            "Return Korean translation only. Verify time, negation and meaning."
-            if translation_only else
-            "Preserve every original kana run. Check particle readings, time and meaning before returning."
-        )
     fields = ("translation",) if translation_only else ("kana", "translation")
     return {
         "model": BASE_ALIAS, "temperature": 0,

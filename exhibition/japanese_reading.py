@@ -31,14 +31,14 @@ class JapaneseReading:
             system_mecab = shutil.which("mecab")
             self.command = [system_mecab] if system_mecab else None
 
-    def lookup(self, sentence, words):
-        if not self.command:
+    def lookup(self, sentence, words, *, timeout=2):
+        if not self.command or timeout <= 0:
             return None, {}
         hints = {word["matched_form"]: word["reading"] for word in words if word["reading"]}
         japanese = unicodedata.normalize("NFKC", sentence)
         try:
             result = subprocess.run(self.command, input=japanese + "\n", check=True, capture_output=True,
-                                    text=True, encoding="utf-8", env=self.env, timeout=2)
+                                    text=True, encoding="utf-8", env=self.env, timeout=timeout)
             out = self.groups(result.stdout, hints)
             locations = {}
             for line in result.stdout.splitlines():

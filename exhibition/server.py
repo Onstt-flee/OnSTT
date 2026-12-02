@@ -16,10 +16,12 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
+from deadline_http import (DEADLINE_HEADER, FALLBACK_BUDGET, PROCESSING_BUDGET,
+                           open_until, remaining)
 from japanese_reading import REGIONS_KO, JapaneseReading
 from model_tasks import (
     BASE_ALIAS, JUDGMENT_ALIAS, KOREAN_NEGATION, NEGATION, TIME_TERMS,
-    changes_tense, japanese_feedback, learning_payload, repair_negative_past,
+    changes_tense, japanese_feedback, learning_payload,
 )
 from pronunciation import hangul_reading, validate_kana_runs
 
@@ -29,17 +31,56 @@ API = "http://127.0.0.1:8001"
 CORRECTION_LLM = LLM
 CORRECTION_API = "http://127.0.0.1:8002"
 MODEL_ALIAS = BASE_ALIAS
+# The dashboard polls every 450 ms. Leave time for polling and result publication.
+DISPLAY_RESERVE = 0.6
+LOCAL_READING_RESERVE = 0.35
+RECORD_AGAIN = "문장의 의미를 정확하게 파악하기 어렵습니다. 다시 한번 발화해 주세요."
+JAPANESE_TEXT = re.compile(r"[ぁ-ゖァ-ヶ一-龯]")
 OPENER = build_opener(ProxyHandler({}))
 
 
-def request(base, route, data=None, timeout=120):
+def request(base, route, data=None, timeout=120, *, deadline=None):
     payload = None if data is None else json.dumps(data, ensure_ascii=False).encode()
-    req = Request(base + route, data=payload, headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if deadline is not None:
+        headers[DEADLINE_HEADER] = str(deadline)
+    req = Request(base + route, data=payload, headers=headers)
     try:
-        with OPENER.open(req, timeout=timeout) as response:
-            return json.load(response)
+        opener = OPENER.open(req, timeout=timeout) if deadline is None else open_until(req, deadline)
+        with opener as response:
+            try:
+                return json.load(response)
+            except ValueError:
+                if deadline is not None:
+                    remaining(deadline)
+                raise
     except HTTPError as exc:
-        raise RuntimeError(f"{route}: HTTP {exc.code} {exc.read(600).decode(errors='replace')}") from exc
+        detail = exc.read(600).decode(errors="replace")
+        raise RuntimeError(f"{route}: HTTP {exc.code} {detail}") from exc
+
+
+def uncertain_correction(analysis=None):
+    return {
+        "corrected_text": None, "is_correct": None, "error_types": [],
+        "model_name": (analysis or {}).get("model_name") or "unavailable",
+        "adapter_name": (analysis or {}).get("adapter_name"),
+        "correction_uncertain": True,
+        "feedback_ko": RECORD_AGAIN,
+        "feedback_ja": "文の意味を正確に把握できません。もう一度話してください。",
+    }
+
+
+def meaning_violations(original, corrected):
+    violations = []
+    if bool(NEGATION.search(original)) != bool(NEGATION.search(corrected)):
+        violations.append("negation")
+    if changes_tense(original, corrected):
+        violations.append("tense")
+    if any(original.count(term) != corrected.count(term) for term in (*TIME_TERMS, *REGIONS_KO)):
+        violations.append("time or place")
+    if re.findall(r"\d+", original) != re.findall(r"\d+", corrected):
+        violations.append("quantity")
+    return violations
 
 
 def healthy(base):
@@ -169,73 +210,71 @@ class Exhibition:
             self.result_published = None
             result = {"id": self.result_number, "text": text, "perf": values}
             self.state["result"] = result
-            if not text:
-                self.state["error"] = "Whisper 인식 문장이 비어 있습니다."
-                return
             self.state.update(phase="correction", error=None)
             threading.Thread(target=self.analyze, args=(result, self.capture_started, self.capture_ended),
                              daemon=True).start()
 
-    def correct(self, utterance_id, text, stages=None):
+    def correct(self, utterance_id, text, stages=None, *, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + PROCESSING_BUDGET
         if stages is None:
             stages = {}
         route = f"/utterances/{utterance_id}"
-        repaired = repair_negative_past(text)
-        if re.search(r"[ぁ-ゖァ-ヶ一-龯]", text):
+        if JAPANESE_TEXT.search(text):
             started = time.monotonic()
             try:
-                judgment = request(self.api, route + "/judgment", {"learner_level": "N5"}, timeout=35)
-                stages["judgment_http"] = (time.monotonic() - started) * 1000
+                judgment = request(self.api, route + "/judgment", {"learner_level": "N5"}, deadline=deadline)
+            except TimeoutError as exc:
+                logging.warning("Judgment timed out for utterance %d: %s", utterance_id, exc)
+                return uncertain_correction(), None
+            except (RuntimeError, OSError, ValueError) as exc:
+                logging.warning("Judgment unavailable for utterance %d: %s", utterance_id, exc)
+            else:
                 latency = judgment.get("latency_ms")
                 if isinstance(latency, (float, int)):
                     stages["judgment_transport"] = latency
-                    stages["judgment_api_overhead"] = max(0, stages["judgment_http"] - latency)
-                decision = judgment["decision"]
-                corrected = judgment["corrected_text"]
-                if not repaired and decision in {"acceptable", "needs_correction"} and re.search(r"[ぁ-ゖァ-ヶ一-龯]", corrected):
-                    changed_negation = bool(NEGATION.search(text)) != bool(NEGATION.search(corrected))
-                    changed_term = any(text.count(term) != corrected.count(term) for term in (*TIME_TERMS, *REGIONS_KO))
-                    changed_number = re.findall(r"\d+", text) != re.findall(r"\d+", corrected)
-                    if changed_negation or changed_term or changed_number or changes_tense(text, corrected):
-                        return {
-                            "corrected_text": text, "is_correct": None, "error_types": [],
-                            "model_name": judgment["model_name"], "adapter_name": judgment["adapter_name"],
-                        }, {
-                            "feedback_ko": "부정·시제·시간·지명·수량의 의미를 보존하기 위해 원문을 유지했습니다.",
-                            "feedback_ja": "否定・時制・時間・地名・数量の意味を保つため、原文を残しました。",
-                        }
-                    return {
-                        "corrected_text": corrected, "is_correct": decision == "acceptable",
-                        "error_types": judgment["error_types"], "model_name": judgment["model_name"],
-                        "adapter_name": judgment["adapter_name"],
-                    }, {
-                        "feedback_ko": judgment["reason_ko"] if decision == "needs_correction" else "자연스러운 문장입니다.",
-                        "feedback_ja": japanese_feedback(judgment["edits"]) if decision == "needs_correction" else "自然な文です。",
-                    }
-            except (RuntimeError, OSError, KeyError, ValueError) as exc:
+                    stages["judgment_api_overhead"] = max(0, (time.monotonic() - started) * 1000 - latency)
+                decision = judgment.get("decision")
+                corrected = judgment.get("corrected_text") or ""
+                violations = meaning_violations(text, corrected)
+                if (decision not in {"acceptable", "needs_correction"}
+                        or not JAPANESE_TEXT.search(corrected) or violations):
+                    logging.warning("Judgment withheld for utterance %d: decision=%s, violations=%s, reason=%s",
+                                    utterance_id, decision, violations, judgment.get("reason_ko"))
+                    return uncertain_correction(judgment), None
+                return {
+                    "corrected_text": corrected, "is_correct": decision == "acceptable",
+                    "error_types": judgment["error_types"], "model_name": judgment["model_name"],
+                    "adapter_name": judgment["adapter_name"],
+                }, {
+                    "feedback_ko": judgment["reason_ko"] if decision == "needs_correction" else "자연스러운 문장입니다.",
+                    "feedback_ja": japanese_feedback(judgment["edits"]) if decision == "needs_correction" else "自然な文です。",
+                }
+            finally:
                 stages["judgment_http"] = (time.monotonic() - started) * 1000
-                logging.warning("Judgment result unavailable for utterance %d: %s", utterance_id, exc)
-        if repaired:
-            logging.info("Applied negative past copula repair to utterance %d", utterance_id)
-            return {
-                "corrected_text": repaired, "is_correct": False, "error_types": ["verb_conjugation_error"],
-                "model_name": "rule_based_repair", "adapter_name": None,
-            }, {
-                "feedback_ko": "겹친 어미를 정리해 과거의 부정 표현으로 고쳤습니다.",
-                "feedback_ja": "語尾の重なりを直し、過去の否定表現にしました。",
-            }
+
         started = time.monotonic()
-        result = request(self.api, route + "/analyze", {}, timeout=135)
-        stages["fallback_http"] = (time.monotonic() - started) * 1000
-        corrected = result.get("corrected_text") or text
-        if changes_tense(text, corrected) or bool(NEGATION.search(text)) != bool(NEGATION.search(corrected)):
-            result.update(corrected_text=text, is_correct=None, error_types=[],
-                          feedback_ko="원문의 시제와 부정 표현을 보존했습니다。",
-                          feedback_ja="原文の時制と否定の意味を保ちました。")
+        try:
+            result = request(self.api, route + "/analyze", {},
+                             deadline=min(deadline, started + FALLBACK_BUDGET))
+        except (RuntimeError, OSError, ValueError) as exc:
+            logging.warning("RAG correction unavailable for utterance %d: %s", utterance_id, exc)
+            return uncertain_correction(), None
+        finally:
+            stages["fallback_http"] = (time.monotonic() - started) * 1000
+        corrected = result.get("corrected_text") or ""
+        violations = meaning_violations(text, corrected)
+        if (not result.get("confidence") or not isinstance(result.get("is_correct"), bool)
+                or not JAPANESE_TEXT.search(corrected) or violations
+                or {"fragment", "non_japanese_input"}.intersection(result.get("error_types") or [])):
+            logging.warning("RAG result withheld for utterance %d: violations=%s, errors=%s, reason=%s",
+                            utterance_id, violations, result.get("error_types"), result.get("feedback_ko"))
+            return uncertain_correction(result), None
         return result, None
 
     def analyze(self, result, started, capture_ended=None):
         begin = time.monotonic()
+        deadline = (capture_ended if capture_ended is not None else begin) + PROCESSING_BUDGET - DISPLAY_RESERVE
         stages = {}
         if started is not None:
             stages["recording_through_uart"] = (begin - started) * 1000
@@ -245,10 +284,15 @@ class Exhibition:
             stages["stt_inference"] = result["perf"]["inference_us"] / 1000
         try:
             stage = time.monotonic()
+            if not result["text"]:
+                logging.warning("Whisper returned an empty transcript")
+                with self.lock:
+                    result["analysis"] = uncertain_correction()
+                return
             if self.session is None:
                 self.session = request(self.api, "/sessions", {
                     "user_id": None, "topic": "ONSTT 전시 · 일본어 회화",
-                })["session_id"]
+                }, deadline=deadline)["session_id"]
             stages["session"] = (time.monotonic() - stage) * 1000
             stage = time.monotonic()
             samples = result["perf"].get("samples")
@@ -257,19 +301,15 @@ class Exhibition:
                 "session_id": self.session, "stt_text": text, "language": "ja",
                 "duration": samples / 16000 if samples is not None else None,
                 "sample_rate": 16000, "channels": 1, "stt_model": "MK3 Whisper Tiny (ja)",
-            })
+            }, deadline=deadline)
             stages["utterance_save"] = (time.monotonic() - stage) * 1000
             utterance_id = utterance["utterance_id"]
-            analysis, feedback = self.correct(utterance_id, text, stages)
+            analysis, feedback = self.correct(utterance_id, text, stages, deadline=deadline - LOCAL_READING_RESERVE)
             elapsed = (time.monotonic() - begin) * 1000
-            corrected = analysis.get("corrected_text") or ""
+            corrected = analysis.get("corrected_text") or text
             with self.lock:
-                result.update(analysis=analysis, correction_ms=elapsed)
+                result.update(analysis={**analysis, **(feedback or {})}, correction_ms=elapsed)
                 self.state["phase"] = "translation"
-            if not corrected or "non_japanese_input" in (analysis.get("error_types") or ""):
-                raise ValueError("일본어 발화를 인식한 후 발음과 번역을 표시할 수 있습니다.")
-            if analysis.get("confidence") == 0:
-                raise ValueError(analysis.get("feedback_ko") or "문장 교정에 실패했습니다.")
             stage = time.monotonic()
             vocab = self.retrieve_vocab(corrected)
             words = vocab["matched_words"]
@@ -281,86 +321,95 @@ class Exhibition:
                     continue
             stages["vocab"] = (time.monotonic() - stage) * 1000
             stage = time.monotonic()
-            local_pronunciation, locations = self.reading.lookup(corrected, words)
+            local_pronunciation, locations = self.reading.lookup(corrected, words, timeout=max(0, min(2, deadline - stage)))
             stages["offline_pronunciation"] = (time.monotonic() - stage) * 1000
             required_terms = {**locations, **{term: ko for term, ko in TIME_TERMS.items() if term in corrected}}
             with self.lock:
                 result["words"] = words
                 result["learning"] = {"pronunciation": local_pronunciation, "readings": readings}
-                if feedback is not None:
-                    result["analysis"] = {**analysis, **feedback}
-            try:
-                for repair in (False, True):
-                    stage = time.monotonic()
-                    response = request(self.llm, "/v1/chat/completions",
-                                       learning_payload(corrected, words, required_terms=required_terms, repair=repair,
-                                                        translation_only=local_pronunciation is not None))
-                    elapsed = (time.monotonic() - stage) * 1000
-                    timing = response.get("timings") or {}
-                    usage = response.get("usage") or {}
-                    logging.info("Learning request utterance=%d attempt=%d prompt_tokens=%s cached_tokens=%s output_tokens=%s elapsed_ms=%.1f",
-                                 utterance_id, 2 if repair else 1, usage.get("prompt_tokens"), timing.get("cache_n"),
-                                 usage.get("completion_tokens"), elapsed)
-                    prefill, decode = timing.get("prompt_ms", 0), timing.get("predicted_ms", 0)
-                    for key, value in (
-                        ("translation_http", elapsed), ("translation_prefill", prefill),
-                        ("translation_decode", decode),
-                        ("translation_api_wait", max(0, elapsed - prefill - decode)),
-                    ):
-                        stages[key] = stages.get(key, 0) + value
-                    try:
-                        details = json.loads(response["choices"][0]["message"]["content"])
-                        if not isinstance(details, dict):
-                            raise ValueError("학습 모델 결과가 JSON 객체가 아닙니다.")
-                        pronunciation = local_pronunciation
-                        if pronunciation is None:
-                            kana = details.get("kana")
-                            validate_kana_runs(corrected, kana)
-                            pronunciation = hangul_reading(kana)
-                        translation = details.get("translation", "")
-                        if not isinstance(translation, str) or not re.search(r"[가-힣]", translation):
-                            raise ValueError("모델이 번역을 한국어로 반환하지 않았습니다.")
-                        compact = "".join(translation.split())
-                        if any("".join(term.split()) not in compact for term in required_terms.values()):
-                            raise ValueError("번역에서 원문의 시간 표현 또는 지명을 확인할 수 없습니다.")
-                        if NEGATION.search(corrected) and not KOREAN_NEGATION.search(translation):
-                            raise ValueError("번역에서 원문의 부정 표현을 확인할 수 없습니다.")
-                        break
-                    except ValueError as exc:
-                        logging.warning("Learning validation utterance=%d attempt=%d: %s",
-                                        utterance_id, 2 if repair else 1, exc)
-                        if repair:
-                            raise
-                with self.lock:
-                    result["learning"] = {"pronunciation": pronunciation, "translation": translation, "readings": readings}
-            except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError) as exc:
-                logging.warning("Learning result unavailable utterance=%d: %s", utterance_id, exc)
-                with self.lock:
-                    result["learning"]["translation_error"] = "번역을 표시할 수 없습니다."
-                    if local_pronunciation is None:
-                        result["learning"]["pronunciation_error"] = "발음을 표시할 수 없습니다."
-            finally:
-                with self.lock:
-                    if capture_ended is not None:
-                        self.result_published = time.monotonic()
-                        result["total_ms"] = (self.result_published - capture_ended) * 1000
-                if feedback is not None:
-                    stage = time.monotonic()
+            if not analysis.get("correction_uncertain"):
+                self.learn(utterance_id, corrected, words, required_terms, result, stages, deadline)
+            with self.lock:
+                if capture_ended is not None:
+                    self.result_published = time.monotonic()
+                    result["total_ms"] = (self.result_published - capture_ended) * 1000
+            if feedback is not None:
+                stage = time.monotonic()
+                try:
                     request(self.api, f"/performance/analysis/{utterance_id}",
-                            {**analysis, **feedback, "vocab_context": vocab["vocab_context"]}, timeout=5)
+                            {**analysis, **feedback, "vocab_context": vocab["vocab_context"]},
+                            deadline=min(deadline, stage + 5))
+                except (OSError, RuntimeError, ValueError) as exc:
+                    logging.warning("Analysis persistence unavailable utterance=%d: %s", utterance_id, exc)
+                finally:
                     stages["analysis_save_and_rag"] = (time.monotonic() - stage) * 1000
-        except Exception as exc:
+        except TimeoutError as exc:
+            logging.warning("Exhibition processing expired: %s", exc)
+            with self.lock:
+                result.setdefault("analysis", uncertain_correction())
+        except Exception:
             logging.exception("MK3 analysis failed")
             with self.lock:
-                self.state["error"] = str(exc)
+                result.setdefault("analysis", uncertain_correction())
         finally:
             with self.lock:
+                if capture_ended is not None and self.result_published is None:
+                    self.result_published = time.monotonic()
+                    result["total_ms"] = (self.result_published - capture_ended) * 1000
                 result["processing_ms"] = (time.monotonic() - begin) * 1000
                 result["stages_ms"] = {key: round(value, 2) for key, value in stages.items()}
                 logging.info("exhibit latency: correction_ms=%s processing_ms=%.1f capture_end_to_result_ms=%s stages_ms=%s",
                              result.get("correction_ms"), result["processing_ms"], result.get("total_ms"),
                              result["stages_ms"])
                 self.state["phase"] = "idle"
+
+    def learn(self, utterance_id, text, words, required_terms, result, stages, deadline):
+        pronunciation = result["learning"]["pronunciation"]
+        translation = None
+        began = time.monotonic()
+        try:
+            response = request(self.llm, "/v1/chat/completions",
+                               learning_payload(text, words, required_terms=required_terms,
+                                                translation_only=pronunciation is not None),
+                               deadline=deadline)
+            timing = response.get("timings") or {}
+            usage = response.get("usage") or {}
+            elapsed = (time.monotonic() - began) * 1000
+            prefill, decode = timing.get("prompt_ms", 0), timing.get("predicted_ms", 0)
+            stages.update(translation_prefill=prefill, translation_decode=decode,
+                          translation_api_wait=max(0, elapsed - prefill - decode))
+            logging.info("Learning request utterance=%d prompt_tokens=%s cached_tokens=%s output_tokens=%s elapsed_ms=%.1f",
+                         utterance_id, usage.get("prompt_tokens"), timing.get("cache_n"),
+                         usage.get("completion_tokens"), elapsed)
+            details = json.loads(response["choices"][0]["message"]["content"])
+            if not isinstance(details, dict):
+                raise ValueError("Learning response is not an object")
+            if pronunciation is None:
+                try:
+                    kana = details.get("kana")
+                    validate_kana_runs(text, kana)
+                    pronunciation = hangul_reading(kana)
+                except (TypeError, ValueError) as exc:
+                    logging.warning("Pronunciation rejected for utterance %d: %s", utterance_id, exc)
+            candidate = details.get("translation")
+            if not isinstance(candidate, str) or not re.search(r"[가-힣]", candidate):
+                raise ValueError("Translation is not Korean")
+            compact = "".join(candidate.split())
+            if any("".join(term.split()) not in compact for term in required_terms.values()):
+                raise ValueError("Translation omitted the required time or place")
+            if NEGATION.search(text) and not KOREAN_NEGATION.search(candidate):
+                raise ValueError("Translation lost the source negation")
+            translation = candidate
+        except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError) as exc:
+            logging.warning("Learning result unavailable utterance=%d: %s", utterance_id, exc)
+        finally:
+            stages["translation_http"] = (time.monotonic() - began) * 1000
+            with self.lock:
+                result["learning"].update(pronunciation=pronunciation, translation=translation)
+                if translation is None:
+                    result["learning"]["translation_error"] = "번역을 표시할 수 없습니다."
+                if pronunciation is None:
+                    result["learning"]["pronunciation_error"] = "발음을 표시할 수 없습니다."
 
 
 def serve(app, token):

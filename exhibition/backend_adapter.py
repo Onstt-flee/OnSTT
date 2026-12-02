@@ -1,7 +1,7 @@
 """Reuse the existing FastAPI application and give the exhibit its own model slots."""
 import os
 import sys
-from functools import partial
+from contextvars import ContextVar
 import json
 import logging
 import time
@@ -23,16 +23,42 @@ from analyzer.rule_filter import validate_input
 from analyzer.sentence_classifier import classify_sentence
 from database import get_db
 from evaluation.judgment.runner import PROMPT_VERSION_V2, build_request, call_endpoint
+from deadline_http import DEADLINE_HEADER, FALLBACK_BUDGET, PROCESSING_BUDGET, open_until
 from model_tasks import JUDGMENT_ALIAS, JUDGMENT_SLOT, LEARNING_SLOT, learning_payload
 from server import request
 
 app = main.app
 llama = os.environ["ONSTT_CORRECTION_LLAMA"]
 chat_route = "/v1/chat/completions"
+request_deadline = ContextVar("request_deadline", default=float("inf"))
+
+
+@app.middleware("http")
+async def bound_correction(request, call_next):
+    if request.method != "POST" or not request.url.path.startswith("/utterances/"):
+        return await call_next(request)
+    budgets = {"analyze": FALLBACK_BUDGET, "judgment": PROCESSING_BUDGET}
+    budget = budgets.get(request.url.path.rsplit("/", 1)[-1])
+    if budget is None:
+        return await call_next(request)
+    limit = time.monotonic() + budget
+    try:
+        deadline = min(limit, float(request.headers.get(DEADLINE_HEADER, limit)))
+    except ValueError:
+        deadline = limit
+    token = request_deadline.set(deadline)
+    try:
+        return await call_next(request)
+    finally:
+        request_deadline.reset(token)
 
 
 def judgment_transport(*, request_body, **kwargs):
-    response = call_endpoint(request_body={**request_body, "cache_prompt": True, "id_slot": JUDGMENT_SLOT}, **kwargs)
+    def opener(req, *, timeout):
+        return open_until(req, min(request_deadline.get(), time.monotonic() + timeout))
+
+    response = call_endpoint(request_body={**request_body, "cache_prompt": True, "id_slot": JUDGMENT_SLOT},
+                             opener=opener, **kwargs)
     if response["transport_success"]:
         timings = json.loads(response["raw_response"]).get("timings") or {}
         usage = response.get("usage") or {}
@@ -47,7 +73,20 @@ def judgment_transport(*, request_body, **kwargs):
 
 
 # Preserve the existing judgment contract and persistence, with slot pinning.
-main.run_judgment = partial(run_judgment, endpoint=llama + chat_route, transport=judgment_transport)
+def run_exhibit_judgment(text, **kwargs):
+    attempted = False
+
+    def transport(**request):
+        nonlocal attempted
+        if attempted:
+            return {"transport_success": False, "error": "Judgment contract retry skipped for exhibition"}
+        attempted = True
+        return judgment_transport(**request)
+
+    return run_judgment(text, endpoint=llama + chat_route, transport=transport, **kwargs)
+
+
+main.run_judgment = run_exhibit_judgment
 
 
 def legacy_correction(prompt):
@@ -59,7 +98,7 @@ def legacy_correction(prompt):
                 {"role": "system", "content": "You are a strict Japanese sentence correction assistant. Return only valid JSON."},
                 {"role": "user", "content": prompt},
             ],
-        })
+        }, deadline=min(request_deadline.get(), time.monotonic() + FALLBACK_BUDGET))
         return {"success": True, "raw_text": response["choices"][0]["message"]["content"],
                 "model_name": llm_client.DEFAULT_MODEL_NAME, "adapter_name": None, "error": None}
     except Exception as exc:

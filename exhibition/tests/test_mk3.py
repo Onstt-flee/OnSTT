@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from server import Exhibition
+from server import Exhibition, RECORD_AGAIN
 from japanese_reading import JapaneseReading
 from model_tasks import KOREAN_NEGATION, changes_tense, japanese_feedback
 from pronunciation import hangul_reading, validate_kana_runs
@@ -98,25 +98,79 @@ class Mk3FlowTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             hangul_reading("水をください")
 
-    def test_judgment_insufficient_evidence_uses_existing_analysis(self):
+    def test_judgment_abstention_requests_another_recording_without_rag(self):
         original = "これはどれですか。"
-        with patch("server.request", side_effect=[
-            {"decision": "insufficient_evidence", "corrected_text": original},
-            {"corrected_text": original, "feedback_ja": "確認してください。"},
-        ]) as request:
+        with patch("server.request", return_value={
+            "decision": "insufficient_evidence", "corrected_text": original,
+            "model_name": "judgment-v02d", "adapter_name": "judgment",
+        }) as request:
             analysis, feedback = self.app.correct(1, original)
         self.assertIsNone(feedback)
-        self.assertEqual(analysis["corrected_text"], original)
-        self.assertEqual([call.args[1] for call in request.call_args_list],
-                         ["/utterances/1/judgment", "/utterances/1/analyze"])
+        self.assertIsNone(analysis["corrected_text"])
+        self.assertEqual(analysis["feedback_ko"], RECORD_AGAIN)
+        request.assert_called_once()
 
-    def test_negative_past_repair_avoids_slow_fallback_after_judgment_contract_failure(self):
-        with patch("server.request", side_effect=RuntimeError("Judgment contract violation")) as request:
-            analysis, feedback = self.app.correct(33, "私は学生じゃないですでした")
-        self.assertEqual(analysis["corrected_text"], "私は学生ではありませんでした。")
-        self.assertEqual(request.call_args.args[1], "/utterances/33/judgment")
-        self.assertEqual(request.call_count, 1)
-        self.assertIn("과거", feedback["feedback_ko"])
+    def test_stt_misrecognition_rag_timeout_publishes_partial_result_once(self):
+        original = "昨日は駅で天気を電車しました。"
+        result = {"text": original, "perf": {}}
+        began = time.monotonic()
+        with (patch.object(self.app.reading, "lookup", return_value=("키노오와 에키데", {})),
+              patch("server.request", side_effect=[
+                  {"session_id": 1}, {"utterance_id": 33},
+                  RuntimeError("Judgment unavailable"),
+                  TimeoutError("RAG deadline exceeded"),
+              ]) as request):
+            self.app.analyze(result, None, began - 2)
+        calls = request.call_args_list
+        self.assertEqual([call.args[1] for call in calls],
+                         ["/sessions", "/utterances", "/utterances/33/judgment", "/utterances/33/analyze"])
+        self.assertLess(calls[-1].kwargs["deadline"] - began, 10.1)
+        self.assertEqual(result["text"], original)
+        self.assertIsNone(result["analysis"]["corrected_text"])
+        self.assertEqual(result["analysis"]["feedback_ko"], RECORD_AGAIN)
+        self.assertEqual(result["learning"]["pronunciation"], "키노오와 에키데")
+        self.assertNotIn("translation", result["learning"])
+        self.assertLess(result["total_ms"], 15000)
+        self.assertEqual(self.app.snapshot()["phase"], "idle")
+        self.app.control("start")
+        self.assertEqual(self.exchange()["command"], "S")
+
+    def test_judgment_timeout_does_not_start_another_correction(self):
+        original = "今日駅で雨ご飯に行きます。"
+        with patch("server.request", side_effect=TimeoutError) as request:
+            analysis, _ = self.app.correct(1, original)
+        request.assert_called_once()
+        self.assertIsNone(analysis["corrected_text"])
+        self.assertTrue(analysis["correction_uncertain"])
+
+    def test_negative_past_copula_uses_model_response(self):
+        original = "昔は医者じゃないですでした。"
+        corrected = "昔は医者ではなかったです。"
+        with patch("server.request", return_value={
+            "decision": "needs_correction", "corrected_text": corrected,
+            "error_types": ["copula_conjugation"], "model_name": "judgment-v02d",
+            "adapter_name": "judgment", "reason_ko": "활용을 고쳤습니다.",
+            "edits": [{"source": "じゃないですでした", "replacement": "ではなかったです"}],
+        }) as request:
+            analysis, _ = self.app.correct(33, original)
+        self.assertEqual(analysis["corrected_text"], corrected)
+        request.assert_called_once()
+
+    def test_rag_rejects_changed_place_after_judgment_failure(self):
+        with patch("server.request", side_effect=[
+            RuntimeError("Judgment unavailable"),
+            {"corrected_text": "大阪に行きます。", "is_correct": False, "confidence": 0.9},
+        ]) as request:
+            analysis, _ = self.app.correct(1, "京都に行きます。")
+        self.assertEqual(request.call_count, 2)
+        self.assertIsNone(analysis["corrected_text"])
+        self.assertEqual(analysis["feedback_ko"], RECORD_AGAIN)
+
+    def test_confident_rag_result_retains_feedback_after_judgment_failure(self):
+        rag = {"corrected_text": "公園で走ります。", "is_correct": False, "confidence": 0.9,
+               "feedback_ko": "조사를 수정했습니다."}
+        with patch("server.request", side_effect=[RuntimeError("Judgment unavailable"), rag]):
+            self.assertEqual(self.app.correct(1, "公園を走ります。"), (rag, None))
 
     def test_tense_and_korean_negative_copula(self):
         self.assertTrue(changes_tense("私は学生ではありませんでした。", "私は学生ではありません。"))
@@ -125,22 +179,30 @@ class Mk3FlowTest(unittest.TestCase):
             self.assertIsNotNone(KOREAN_NEGATION.search(sentence))
         self.assertIsNone(KOREAN_NEGATION.search("저는 학생입니다."))
 
-    def test_translation_failure_preserves_other_fields_and_final_time(self):
-        translation = {"choices": [{"message": {"content": '{"translation":"저는 학생이었습니다."}'}}]}
-        original = "私は学生じゃないですでした"
+    def test_translation_failure_preserves_valid_model_pronunciation(self):
+        translation = {"choices": [{"message": {"content": json.dumps({
+            "kana": "わたしわ きょうとえ いきません",
+            "translation": "저는 도쿄에 갑니다.",
+        })}}]}
+        original = "私は京都へ行きません。"
         result = {"text": original, "perf": {}}
-        with (patch.object(self.app.reading, "lookup", return_value=("와타시와 가쿠세이", {})),
+        with (patch.object(self.app.reading, "lookup", return_value=(None, {"京都": "교토"})),
               patch("server.request", side_effect=[
-                  {"session_id": 1}, {"utterance_id": 33}, RuntimeError("Judgment contract violation"),
-                  translation, translation, {"id": 4},
+                  {"session_id": 1}, {"utterance_id": 33},
+                  {"decision": "acceptable", "corrected_text": original, "error_types": [],
+                   "model_name": "judgment-v02d", "adapter_name": "judgment"},
+                  translation, {"id": 4},
               ]) as request):
             self.app.analyze(result, None, time.monotonic())
-        self.assertEqual(result["analysis"]["corrected_text"], "私は学生ではありませんでした。")
-        self.assertEqual(result["learning"]["pronunciation"], "와타시와 가쿠세이")
+        self.assertEqual(result["analysis"]["corrected_text"], original)
+        self.assertEqual(result["learning"]["pronunciation"], "와타시와 쿄우토에 이키마센")
         self.assertIn("translation_error", result["learning"])
         self.assertGreater(result["total_ms"], 0)
         self.assertFalse(self.app.snapshot().get("error"))
-        self.assertEqual(sum(call.args[1] == "/v1/chat/completions" for call in request.call_args_list), 2)
+        learning_calls = [call for call in request.call_args_list if call.args[1] == "/v1/chat/completions"]
+        self.assertEqual(len(learning_calls), 1)
+        payload = json.loads(learning_calls[0].args[2]["messages"][-1]["content"])
+        self.assertEqual(payload["required_terms"], {"京都": "교토"})
 
     def test_japanese_feedback_uses_actual_edits(self):
         self.assertEqual(japanese_feedback([{"source": "を", "replacement": "に"}]),
@@ -153,9 +215,10 @@ class Mk3FlowTest(unittest.TestCase):
             "model_name": "judgment-v02d", "adapter_name": "judgment",
         }):
             analysis, feedback = self.app.correct(1, original)
-        self.assertEqual(analysis["corrected_text"], original)
+        self.assertIsNone(analysis["corrected_text"])
         self.assertIsNone(analysis["is_correct"])
-        self.assertIn("부정", feedback["feedback_ko"])
+        self.assertIsNone(feedback)
+        self.assertEqual(analysis["feedback_ko"], RECORD_AGAIN)
 
     def test_mecab_output_groups_prefix_particle_and_counter(self):
         output = (
