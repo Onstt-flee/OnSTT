@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from server import Exhibition
+from pronunciation import hangul_reading
 
 
 class Mk3FlowTest(unittest.TestCase):
@@ -31,7 +32,7 @@ class Mk3FlowTest(unittest.TestCase):
             if route == "/v1/chat/completions":
                 self.assertEqual(self.app.snapshot()["phase"], "translation")
                 return {"choices": [{"message": {"content": json.dumps({
-                    "pronunciation": "마이아사 판오 타베마스",
+                    "kana": "まいあさ ぱんお たべます",
                     "translation": "매일 아침 빵을 먹습니다.",
                 })}}]}
             self.fail(f"unexpected path {route}")
@@ -60,6 +61,12 @@ class Mk3FlowTest(unittest.TestCase):
                 self.assertEqual(self.app.state["result"]["learning"]["translation"], "매일 아침 빵을 먹습니다.")
                 self.assertEqual(self.app.state["result"]["perf"]["rtf_x1000"], 320)
                 self.assertGreater(self.app.state["result"]["total_ms"], 0)
+
+    def test_phonetic_kana_to_hangul(self):
+        self.assertEqual(hangul_reading("おみずお いっぱい ください"), "오미즈오 잇파이 쿠다사이")
+        self.assertEqual(hangul_reading("がっこう"), "갓코우")
+        with self.assertRaises(ValueError):
+            hangul_reading("水をください")
 
     def test_disconnect_clears_unsent_command(self):
         self.app.control("start")
