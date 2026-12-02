@@ -1,5 +1,6 @@
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -50,6 +51,7 @@ class Mk3FlowTest(unittest.TestCase):
             self.fail(f"unexpected path {route}")
 
         self.app.control("start")
+        self.app.capture_started = time.monotonic() - 30
         self.assertEqual(self.exchange()["command"], "S")
         self.exchange("@MK3 RECORDING")
         self.app.control("stop")
@@ -62,7 +64,8 @@ class Mk3FlowTest(unittest.TestCase):
             return workers[-1]
 
         with patch("server.request", side_effect=fake_request), patch("server.threading.Thread", side_effect=worker):
-            self.exchange("@MK3 BUSY", "@MK3 TEXT 毎朝パンを", "@MK3 TEXT 食べます。",
+            self.exchange("@MK3 CAPTURE samples=40000 reason=stop", "@MK3 BUSY",
+                          "@MK3 TEXT 毎朝パンを", "@MK3 TEXT 食べます。",
                           "@MK3 PERF samples=40000 cores=4 inference_us=800000 encoder_us=600000 "
                           "decoder_us=100000 rtf_x1000=320 heap_low=323400000",
                           "@MK3 READY mic=1 load_us=29792270")
@@ -73,6 +76,18 @@ class Mk3FlowTest(unittest.TestCase):
                 self.assertEqual(self.app.state["result"]["learning"]["translation"], "매일 아침 빵을 먹습니다.")
                 self.assertEqual(self.app.state["result"]["perf"]["rtf_x1000"], 320)
                 self.assertGreater(self.app.state["result"]["total_ms"], 0)
+                self.assertLess(self.app.state["result"]["total_ms"], 5000)
+                self.assertGreater(self.app.state["result"]["stages_ms"]["recording_through_uart"], 29000)
+
+    def test_ready_logs_model_load_only_internally(self):
+        with self.assertLogs(level="INFO") as logs:
+            self.exchange("@MK3 READY mic=1 load_us=112233")
+            self.exchange("@MK3 READY mic=1 load_us=112233")
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("112233", logs.output[0])
+        state = self.app.snapshot()
+        self.assertNotIn("load_us", state)
+        self.assertNotIn("load_us", " ".join(state["logs"]))
 
     def test_phonetic_kana_to_hangul(self):
         self.assertEqual(hangul_reading("おみずお いっぱい ください"), "오미즈오 잇파이 쿠다사이")

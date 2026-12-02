@@ -6,7 +6,7 @@ const metrics = [
   ["추론", "inference_us", 1e6, " s"], ["입력 음성", "samples", 16000, " s"],
   ["RTF", "rtf_x1000", 1000, ""], ["CPU 코어", "cores", 1, ""],
   ["Encoder", "encoder_us", 1e6, " s"], ["Decoder", "decoder_us", 1e6, " s"],
-  ["모델 로딩", "load_us", 1e6, " s"], ["문장 교정", "correction_ms", 1000, " s"],
+  ["문장 교정", "correction_ms", 1000, " s"],
   ["전체 처리", "total_ms", 1000, " s"],
 ];
 const activity = {
@@ -17,6 +17,7 @@ const activity = {
 let saved = {};
 try { saved = JSON.parse(localStorage.getItem("onstt-exhibition-words") || "{}") || {}; } catch {}
 let showSaved = false, currentWords = [], wordSignature, commandError, recordingRequest = false;
+let displayedResultId, displayedTotal;
 
 for (const [label, key] of metrics) {
   const wrapper = document.createElement("div");
@@ -97,7 +98,12 @@ function render(state) {
   const error = commandError || state.error || state.serial_error;
   byId("error").hidden = !error;
   if (error && byId("error").textContent !== error) put("error", error);
-  const values = {...result.perf, ...result, load_us: state.load_us};
+  if (result.id !== displayedResultId || !Number.isFinite(displayedTotal)) {
+    displayedResultId = result.id;
+    displayedTotal = Number.isFinite(result.total_ms)
+      ? result.total_ms + (state.result_display_delay_ms ?? 0) : undefined;
+  }
+  const values = {...result.perf, ...result, total_ms: displayedTotal};
   for (const [, key, divisor, suffix] of metrics) {
     const value = values[key];
     put(key, Number.isFinite(value) ? (value / divisor).toFixed(divisor > 1 ? 3 : 0) + suffix : "—");

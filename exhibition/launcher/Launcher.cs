@@ -88,7 +88,28 @@ sealed class Launcher : Form
         ports.SelectedItem = selection;
     }
 
-    string Setting(string key) { return Convert.ToString(config[key]); }
+    string Setting(string key)
+    {
+        object value;
+        return config.TryGetValue(key, out value) ? Convert.ToString(value) : "";
+    }
+
+    void SaveLastPort()
+    {
+        if (bridge == null) return;
+        string port = bridge.LastGoodPort;
+        if (String.IsNullOrEmpty(port) || port == Setting("last_good_port")) return;
+        string previous = Setting("last_good_port");
+        config["last_good_port"] = port;
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "config.json"), json.Serialize(config), new UTF8Encoding(false));
+        }
+        catch (IOException)
+        {
+            config["last_good_port"] = previous;
+        }
+    }
 
     static void AddButton(Control target, string label, Action action)
     {
@@ -125,18 +146,19 @@ sealed class Launcher : Form
             };
             info.EnvironmentVariables["WSL_UTF8"] = "1";
             server = new Process { StartInfo = info };
-            DataReceivedEventHandler append = delegate(object sender, DataReceivedEventArgs e) {
-                if (e.Data != null) lock (this) {
-                    try { File.AppendAllText(log, e.Data + Environment.NewLine); }
+            Action<string> appendLog = delegate(string line) {
+                if (line != null) lock (this) {
+                    try { File.AppendAllText(log, line + Environment.NewLine); }
                     catch (IOException) { }
                 }
             };
+            DataReceivedEventHandler append = delegate(object sender, DataReceivedEventArgs e) { appendLog(e.Data); };
             server.OutputDataReceived += append;
             server.ErrorDataReceived += append;
             server.Start();
             server.BeginOutputReadLine();
             server.BeginErrorReadLine();
-            bridge = new Bridge(token, Convert.ToString(ports.SelectedItem));
+            bridge = new Bridge(token, Convert.ToString(ports.SelectedItem), Setting("last_good_port"), appendLog);
             status.Text = "WSL 및 서비스 시작 중";
             openAfterReady = true;
             monitor.Start();
@@ -153,6 +175,7 @@ sealed class Launcher : Form
             return;
         }
         // Bridge requests already run independently of the UI thread.
+        SaveLastPort();
         string message = bridge.Status;
         status.Text = message;
         if (openAfterReady && bridge.Ready)
@@ -174,6 +197,7 @@ sealed class Launcher : Form
 
     void StopSystem()
     {
+        SaveLastPort();
         if (bridge != null) { bridge.Stop(); bridge = null; }
         if (server == null) return;
         if (!server.HasExited)

@@ -13,15 +13,19 @@ sealed class Bridge
     public volatile string Selection;
     public volatile string Status = "UART 및 대시보드 연결 대기";
     public volatile bool Ready;
+    public volatile string LastGoodPort;
     readonly string token;
     readonly Thread worker;
     readonly ManualResetEvent stopped = new ManualResetEvent(false);
     readonly JavaScriptSerializer json = new JavaScriptSerializer();
+    readonly Action<string> log;
 
-    public Bridge(string token, string selection)
+    public Bridge(string token, string selection, string lastGoodPort, Action<string> log)
     {
         this.token = token;
         Selection = selection;
+        LastGoodPort = lastGoodPort;
+        this.log = log;
         worker = new Thread(Run) { IsBackground = true };
         worker.Start();
     }
@@ -38,12 +42,18 @@ sealed class Bridge
         {
             string selection = Selection;
             string[] ports = SerialPort.GetPortNames().OrderBy(name => name).ToArray();
-            string[] candidates = selection == "auto" ? ports : new[] { selection };
-            Exchange(null, ports, null, null);
+            var candidates = selection == "auto"
+                ? new[] { LastGoodPort, "COM7" }.Concat(ports).Where(port => !String.IsNullOrEmpty(port))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                : new[] { selection };
             foreach (string candidate in candidates)
             {
                 if (stopped.WaitOne(0) || selection != Selection) break;
-                try { Connect(candidate, ports, selection); }
+                try
+                {
+                    log("UART probe: " + candidate);
+                    if (Connect(candidate, ports, selection)) break;
+                }
                 catch (Exception ex)
                 {
                     if (!(ex is IOException || ex is InvalidOperationException ||
@@ -51,11 +61,12 @@ sealed class Bridge
                     Exchange(null, ports, null, candidate + ": " + ex.Message);
                 }
             }
+            if (!stopped.WaitOne(0)) Exchange(null, ports, null, null);
             stopped.WaitOne(600);
         }
     }
 
-    void Connect(string candidate, string[] ports, string selection)
+    bool Connect(string candidate, string[] ports, string selection)
     {
         using (var serial = new SerialPort(candidate, 115200, Parity.None, 8, StopBits.One))
         {
@@ -66,7 +77,8 @@ sealed class Bridge
             bool recognized = false;
             string phase = "WAIT";
             DateTime last = DateTime.UtcNow;
-            DateTime nextProbe = last;
+            serial.Write("?");
+            DateTime nextProbe = last.AddSeconds(1.4);
             var lines = new List<string>();
             while (!stopped.WaitOne(100) && selection == Selection)
             {
@@ -83,13 +95,18 @@ sealed class Bridge
                     string kind = line.Substring(5).Split(' ')[0];
                     if (kind == "BOOT" || kind == "LOADING" || kind == "READY" || kind == "RECORDING" ||
                         kind == "BUSY" || kind == "FATAL") phase = kind;
+                    if (kind == "READY" && !String.Equals(candidate, LastGoodPort, StringComparison.OrdinalIgnoreCase))
+                    {
+                        LastGoodPort = candidate;
+                        log("UART ready: " + candidate);
+                    }
                     recognized = true;
                     last = now;
                     lines.Add(line);
                 }
                 if (offset > 0) buffer.Remove(0, offset);
                 double timeout = !recognized ? 2 : phase == "LOADING" || phase == "BUSY" ? 150 : 8;
-                if (phase != "FATAL" && (now - last).TotalSeconds > timeout) return;
+                if (phase != "FATAL" && (now - last).TotalSeconds > timeout) return recognized;
                 if (recognized)
                 {
                     string command = Exchange(candidate, ports, lines, null);
@@ -106,6 +123,7 @@ sealed class Bridge
                 }
             }
             if (phase == "RECORDING") serial.Write("E");
+            return recognized;
         }
     }
 

@@ -60,6 +60,10 @@ class Exhibition:
         self.logs = deque(maxlen=80)
         self.segments = []
         self.capture_started = None
+        self.capture_ended = None
+        self.model_load_us = None
+        self.result_number = 0
+        self.result_published = None
         self.pending_at = 0
         self.last_bridge = 0
         self.command = None
@@ -78,7 +82,12 @@ class Exhibition:
             if self.state["mk3"] == "PENDING" and time.monotonic() - self.pending_at > 12:
                 self.state.update(mk3="WAIT", error="MK3 명령 응답 시간 초과")
                 self.command = None
-            return {**self.state, "logs": list(self.logs)}
+            snapshot = {**self.state, "logs": list(self.logs)}
+            if snapshot.get("result") is not None:
+                snapshot["result"] = dict(snapshot["result"])
+            if self.result_published is not None:
+                snapshot["result_display_delay_ms"] = max(0, (time.monotonic() - self.result_published) * 1000)
+            return snapshot
 
     def control(self, action):
         with self.lock:
@@ -87,6 +96,8 @@ class Exhibition:
                 self.state.update(result=None, error=None, phase="idle")
                 self.segments.clear()
                 self.capture_started = time.monotonic()
+                self.capture_ended = None
+                self.result_published = None
                 self.command = "S"
             elif action == "stop" and state["mk3"] == "RECORDING":
                 self.command = "E"
@@ -102,7 +113,9 @@ class Exhibition:
             if port != self.state["uart"]:
                 self.segments.clear()
                 self.capture_started = None
-                self.state.update(uart=port, mk3="WAIT", mic=False, load_us=None)
+                self.capture_ended = None
+                self.model_load_us = None
+                self.state.update(uart=port, mk3="WAIT", mic=False)
                 self.command = None
             self.state["ports"] = data.get("ports", [])
             self.state["serial_error"] = data.get("error")
@@ -115,22 +128,31 @@ class Exhibition:
     def parse_line(self, line):
         if not line.startswith("@MK3 "):
             return
-        self.logs.append(line)
         kind, _, body = line[5:].partition(" ")
+        self.logs.append(re.sub(r"\s+load_us=-?\d+", "", line) if kind == "READY" else line)
         values = {}
         for key, raw in re.findall(r"(\w+)=(-?\d+)(?:\s|$)", body):
             values[key] = int(raw)
         if kind == "READY":
-            self.state.update(mk3=kind, mic=values.get("mic") == 1, load_us=values.get("load_us"))
+            load_us = values.get("load_us")
+            if load_us is not None and load_us != self.model_load_us:
+                logging.info("MK3 initial Whisper model load: %d us", load_us)
+                self.model_load_us = load_us
+            self.state.update(mk3=kind, mic=values.get("mic") == 1)
             self.segments.clear()
             self.capture_started = None
+            self.capture_ended = None
         elif kind in {"BOOT", "LOADING", "FATAL"}:
-            self.state.update(mk3=kind, mic=False, load_us=None)
+            self.model_load_us = None
+            self.state.update(mk3=kind, mic=False)
             self.segments.clear()
             if kind == "FATAL":
                 self.state["error"] = body
         elif kind in {"RECORDING", "BUSY"}:
             self.state["mk3"] = kind
+        elif kind == "CAPTURE":
+            # MK3 emits CAPTURE at the end of both manual and time-limited recording.
+            self.capture_ended = time.monotonic()
         elif kind == "ERROR":
             self.state["error"] = body
             self.segments.clear()
@@ -142,14 +164,16 @@ class Exhibition:
             if self.state["phase"] != "idle":
                 self.logs.append("이전 발화 분석 중에 추가 UART 결과를 수신했습니다.")
                 return
-            result = {"text": text, "perf": values}
+            self.result_number += 1
+            self.result_published = None
+            result = {"id": self.result_number, "text": text, "perf": values}
             self.state["result"] = result
             if not text:
                 self.state["error"] = "Whisper 인식 문장이 비어 있습니다."
                 return
             self.state.update(phase="correction", error=None)
-            started = self.capture_started
-            threading.Thread(target=self.analyze, args=(result, started), daemon=True).start()
+            threading.Thread(target=self.analyze, args=(result, self.capture_started, self.capture_ended),
+                             daemon=True).start()
 
     def correct(self, utterance_id, text, stages=None):
         if stages is None:
@@ -193,7 +217,7 @@ class Exhibition:
         stages["fallback_http"] = (time.monotonic() - started) * 1000
         return result, None
 
-    def analyze(self, result, started):
+    def analyze(self, result, started, capture_ended=None):
         begin = time.monotonic()
         stages = {}
         if started is not None:
@@ -284,6 +308,9 @@ class Exhibition:
                             raise
                 with self.lock:
                     result["learning"] = {"pronunciation": pronunciation, "translation": translation, "readings": readings}
+                    if capture_ended is not None:
+                        self.result_published = time.monotonic()
+                        result["total_ms"] = (self.result_published - capture_ended) * 1000
             finally:
                 if feedback is not None:
                     stage = time.monotonic()
@@ -298,10 +325,9 @@ class Exhibition:
             with self.lock:
                 result["processing_ms"] = (time.monotonic() - begin) * 1000
                 result["stages_ms"] = {key: round(value, 2) for key, value in stages.items()}
-                logging.info("exhibit latency: correction_ms=%s processing_ms=%.1f stages_ms=%s",
-                             result.get("correction_ms"), result["processing_ms"], result["stages_ms"])
-                if started is not None:
-                    result["total_ms"] = (time.monotonic() - started) * 1000
+                logging.info("exhibit latency: correction_ms=%s processing_ms=%.1f capture_end_to_result_ms=%s stages_ms=%s",
+                             result.get("correction_ms"), result["processing_ms"], result.get("total_ms"),
+                             result["stages_ms"])
                 self.state["phase"] = "idle"
 
 
