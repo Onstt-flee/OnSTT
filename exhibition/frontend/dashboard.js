@@ -16,7 +16,7 @@ const activity = {
 };
 let saved = {};
 try { saved = JSON.parse(localStorage.getItem("onstt-exhibition-words") || "{}") || {}; } catch {}
-let showSaved = false, currentWords = [], wordSignature, commandError;
+let showSaved = false, currentWords = [], wordSignature, commandError, recordingRequest = false;
 
 for (const [label, key] of metrics) {
   const wrapper = document.createElement("div");
@@ -91,9 +91,9 @@ function render(state) {
   else if (state.phase === "translation") message = "발음과 번역 생성 중";
   else if (state.mk3 === "READY" && !state.mic) message = "MK3 마이크 사용 불가";
   if (byId("activity").textContent !== message) put("activity", message);
-  byId("start").disabled = !(state.mk3 === "READY" && state.mic && state.phase === "idle" &&
+  byId("start").disabled = recordingRequest || !(state.mk3 === "READY" && state.mic && state.phase === "idle" &&
     state.correction_api.startsWith("실행 중") && state.correction_llm.startsWith("실행 중"));
-  byId("stop").disabled = state.mk3 !== "RECORDING";
+  byId("stop").disabled = recordingRequest || state.mk3 !== "RECORDING";
   const error = commandError || state.error || state.serial_error;
   byId("error").hidden = !error;
   if (error && byId("error").textContent !== error) put("error", error);
@@ -131,6 +131,8 @@ async function poll() {
   } finally { setTimeout(poll, 450); }
 }
 async function record(action) {
+  if (recordingRequest) return;
+  recordingRequest = true;
   commandError = null;
   byId(action).disabled = true;
   try {
@@ -139,9 +141,28 @@ async function record(action) {
     });
     if (!res.ok) throw new Error((await res.json()).error);
   } catch (error) { commandError = error.message; }
+  finally { recordingRequest = false; }
 }
 byId("start").onclick = () => record("start");
 byId("stop").onclick = () => record("stop");
+
+function recordingShortcut(event) {
+  if (event.code !== "Space" || event.defaultPrevented || event.isComposing ||
+      event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  const control = event.target.closest?.("button, a, input, select, textarea, summary, [contenteditable], [role=button]");
+  if (control && control !== byId("start") && control !== byId("stop")) return;
+  event.preventDefault();
+  if (event.repeat || recordingRequest) return;
+  if (!byId("stop").disabled) record("stop");
+  else if (!byId("start").disabled) record("start");
+}
+document.addEventListener("keydown", recordingShortcut);
+const generator = byId("generator");
+function bindGeneratorShortcut() {
+  generator.contentDocument?.addEventListener("keydown", recordingShortcut);
+}
+generator.addEventListener("load", bindGeneratorShortcut);
+bindGeneratorShortcut();
 byId("saved-toggle").onclick = () => {
   showSaved = !showSaved;
   byId("saved-toggle").setAttribute("aria-pressed", showSaved);

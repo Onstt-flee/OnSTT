@@ -18,8 +18,9 @@
     <div><p class="eyebrow">ON-DEVICE AI</p><h1>일본어 회화 연습</h1></div>
     <div class="controls">
       <p id="activity" role="status">MK3 연결 대기</p>
-      <button class="primary" id="start" disabled>녹음 시작</button>
-      <button id="stop" disabled>녹음 종료</button>
+      <button class="primary" id="start" aria-keyshortcuts="Space" disabled>녹음 시작</button>
+      <button id="stop" aria-keyshortcuts="Space" disabled>녹음 종료</button>
+      <span class="muted"><kbd>Space</kbd> 시작·종료</span>
     </div>
   </div>
   <p id="error" role="alert" hidden></p>
@@ -42,7 +43,7 @@
     <aside>
       <section class="card">
         <div class="section-head"><h2>일본어 테스트 문장</h2><a href="/tools/STT_Test_Generator_JP.html" target="_blank" rel="noopener">별도 창 ↗</a></div>
-        <iframe title="일본어 테스트 문장 생성기" src="/tools/STT_Test_Generator_JP.html"></iframe>
+        <iframe id="generator" title="일본어 테스트 문장 생성기" src="/tools/STT_Test_Generator_JP.html"></iframe>
       </section>
       <section class="card">
         <div class="section-head"><h2>AI 단어장</h2><button id="saved-toggle" aria-pressed="false">저장한 단어</button></div>
